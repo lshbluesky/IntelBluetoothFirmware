@@ -11,6 +11,7 @@
 #include <Headers/kern_patcher.hpp>
 
 #include <IOKit/usb/IOUSBHostDevice.h>
+#include <IOKit/usb/IOUSBHostInterface.h>
 
 #define DRV_NAME "ibtp"
 
@@ -85,8 +86,11 @@ public:
     mach_vm_address_t oldAsyncIO {};
     mach_vm_address_t oldInitPipe {};
     mach_vm_address_t oldInitPipeConfig {};
+    mach_vm_address_t oldCopyPipe {};
+    static void *newCopyPipe(void *that, uint8_t address);
     
 private:
+    static void enableIdlePolicy(IOService *interface, void *pipe, uint8_t address);
     static void captureIntelInterruptPipe(void *that, StandardUSB::EndpointDescriptor const *descriptor, IOUSBHostDevice *device);
     static void *_hookPipeInstance;
     static AsyncOwnerData *_interruptPipeAsyncOwner;
