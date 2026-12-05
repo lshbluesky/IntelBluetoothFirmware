@@ -66,6 +66,11 @@ static KernelPatcher::KextInfo IntelBTPatcher_IOUsbHostInfo {
     KernelPatcher::KextInfo::Unloaded
 };
 
+// USB idle suspend for the Bluetooth controller. macOS never enables an idle policy on it (real Macs use UART/PCIe
+// Bluetooth), so with Bluetooth on the USB port never suspends and the package cannot reach deep C-states (several
+// watts on laptops). Boot-arg ibtidle=<ms> sets the timeout (default 2000, like Linux btusb autosuspend; 0 = off).
+static uint32_t idleTimeoutMs = 2000;
+
 void *CIntelBTPatcher::_hookPipeInstance = nullptr;
 bool CIntelBTPatcher::_randomAddressInit = false;
 
@@ -73,6 +78,7 @@ bool CIntelBTPatcher::init()
 {
     DBGLOG(DRV_NAME, "%s", __PRETTY_FUNCTION__);
     callbackIBTPatcher = this;
+    PE_parse_boot_argn("ibtidle", &idleTimeoutMs, sizeof(idleTimeoutMs));
     if (getKernelVersion() < KernelVersion::Monterey) {
         lilu.onKextLoadForce(&IntelBTPatcher_IOBluetoothInfo, 1,
         [](void *user, KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
@@ -155,6 +161,21 @@ void CIntelBTPatcher::processKext(KernelPatcher &patcher, size_t index, mach_vm_
             } else {
                 SYSLOG(DRV_NAME, "failed to resolve %s, error = %d", initPipeConfigRequest.symbol, patcher.getError());
                 patcher.clearError();
+            }
+
+            if (idleTimeoutMs) {
+                KernelPatcher::RouteRequest copyPipeRequest {
+                "__ZN18IOUSBHostInterface8copyPipeEh",
+                    newCopyPipe,
+                    oldCopyPipe
+                };
+                patcher.routeMultiple(index, &copyPipeRequest, 1, address, size);
+                if (patcher.getError() == KernelPatcher::Error::NoError) {
+                    SYSLOG(DRV_NAME, "routed %s (idle policy %u ms)", copyPipeRequest.symbol, idleTimeoutMs);
+                } else {
+                    SYSLOG(DRV_NAME, "failed to resolve %s, error = %d", copyPipeRequest.symbol, patcher.getError());
+                    patcher.clearError();
+                }
             }
 
             KernelPatcher::RouteRequest initPipeRequest {
@@ -365,4 +386,45 @@ newInitPipeConfig(void *that, StandardUSB::EndpointDescriptor const *descriptor,
     int ret = FunctionCast(newInitPipeConfig, callbackIBTPatcher->oldInitPipeConfig)(that, descriptor, configDescriptor, controller, device, interface, a7, a8);
     captureIntelInterruptPipe(that, descriptor, device);
     return ret;
+}
+
+#pragma mark - USB idle suspend
+
+#define kUSBWirelessControllerClass 0xE0
+
+void *CIntelBTPatcher::newCopyPipe(void *that, uint8_t address)
+{
+    void *pipe = FunctionCast(newCopyPipe, callbackIBTPatcher->oldCopyPipe)(that, address);
+    if (pipe)
+        enableIdlePolicy(static_cast<IOService *>(that), pipe, address);
+    return pipe;
+}
+
+void CIntelBTPatcher::enableIdlePolicy(IOService *service, void *pipe, uint8_t address)
+{
+    IOUSBHostInterface *interface = OSDynamicCast(IOUSBHostInterface, service);
+    IOUSBHostDevice *device = interface ? OSDynamicCast(IOUSBHostDevice, interface->getProvider()) : nullptr;
+    if (!device)
+        return;
+    const StandardUSB::DeviceDescriptor *deviceDescriptor = device->getDeviceDescriptor();
+    if (!deviceDescriptor || deviceDescriptor->idVendor != VENDOR_USB_INTEL ||
+        deviceDescriptor->bDeviceClass != kUSBWirelessControllerClass)
+        return;
+    // Only for the Bluetooth stack: IntelBluetoothFirmware also takes pipes while it downloads the firmware, and sets
+    // FirmwareLoaded on the device when done.
+    OSBoolean *loaded = OSDynamicCast(OSBoolean, device->getProperty("FirmwareLoaded"));
+    if (!loaded || !loaded->isTrue())
+        return;
+    // The interface policy lets the device suspend when no IO is pending. The HCI event (0x81) and ACL data (0x82)
+    // IN pipes of interface 0 always have a read pending, so they also need a policy, or the device never idles.
+    // The device resumes by itself (remote wakeup) when the controller has data.
+    IOReturn interfaceRet = interface->IOUSBHostInterface::setIdlePolicy(idleTimeoutMs);
+    IOReturn pipeRet = kIOReturnSuccess;
+    const StandardUSB::InterfaceDescriptor *interfaceDescriptor = interface->getInterfaceDescriptor();
+    if ((address == 0x81 || address == 0x82) && interfaceDescriptor && interfaceDescriptor->bInterfaceNumber == 0)
+        pipeRet = static_cast<IOUSBHostPipe *>(pipe)->IOUSBHostPipe::setIdlePolicy(idleTimeoutMs);
+    DBGLOG(DRV_NAME, "idle policy %u ms: interface %u 0x%x, pipe 0x%02x 0x%x", idleTimeoutMs,
+           interfaceDescriptor ? interfaceDescriptor->bInterfaceNumber : 0xFF, interfaceRet, address, pipeRet);
+    if (interfaceRet == kIOReturnSuccess && pipeRet == kIOReturnSuccess)
+        interface->setProperty("IdlePolicyMs", idleTimeoutMs, 32);
 }

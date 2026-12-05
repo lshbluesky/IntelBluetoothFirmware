@@ -31,10 +31,13 @@ enum { kMyOffPowerState = 0, kMyOnPowerState = 1 };
 
 #define kIOPMPowerOff 0
 
+// The "on" state only needs kIOPMLowPower from the USB device. IOUSBHostFamily disables idle suspend while a power
+// child resides in a state whose input power requirement does not include kIOPMLowPower (IOUSBHostFamily.h), so with
+// kIOPMPowerOn here the Bluetooth controller could never suspend, even when idle.
 static IOPMPowerState myTwoStates[2] =
 {
     {1, kIOPMPowerOff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
-    {1, kIOPMPowerOn, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0}
+    {1, kIOPMPowerOn, kIOPMPowerOn, kIOPMLowPower, 0, 0, 0, 0, 0, 0, 0, 0}
 };
 
 bool IntelBluetoothFirmware::init(OSDictionary *dictionary)
