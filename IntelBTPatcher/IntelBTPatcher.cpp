@@ -71,6 +71,13 @@ static KernelPatcher::KextInfo IntelBTPatcher_IOUsbHostInfo {
 // watts on laptops). Boot-arg ibtidle=<ms> sets the timeout (default 2000, like Linux btusb autosuspend; 0 = off).
 static uint32_t idleTimeoutMs = 2000;
 
+// Read Clock fix. The Intel controller answers HCI_Read_Clock (0x1407) with Connection_Handle 0x0000 instead of the
+// handle the host asked about, and bluetoothd then logs "Failed to read BT clock" and streams A2DP without a valid
+// clock. Echo the requested handle back in the Command Complete event. Boot-arg -ibtnoclock turns this off.
+static bool clockFixEnabled = true;
+static volatile uint16_t clockReadHandle = 0;
+static uint32_t clockFixCount = 0;
+
 void *CIntelBTPatcher::_hookPipeInstance = nullptr;
 bool CIntelBTPatcher::_randomAddressInit = false;
 
@@ -79,6 +86,7 @@ bool CIntelBTPatcher::init()
     DBGLOG(DRV_NAME, "%s", __PRETTY_FUNCTION__);
     callbackIBTPatcher = this;
     PE_parse_boot_argn("ibtidle", &idleTimeoutMs, sizeof(idleTimeoutMs));
+    clockFixEnabled = !checkKernelArgument("-ibtnoclock");
     if (getKernelVersion() < KernelVersion::Monterey) {
         lilu.onKextLoadForce(&IntelBTPatcher_IOBluetoothInfo, 1,
         [](void *user, KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
@@ -220,6 +228,7 @@ IOBufferMemoryDescriptor *writeHCIDescriptor = nullptr;
 #define HCI_OP_LE_SET_SCAN_PARAM        0x200B
 #define HCI_OP_LE_SET_SCAN_ENABLE       0x200C
 #define HCI_OP_LE_READ_REMOTE_FEATURES  0x2016
+#define HCI_OP_READ_CLOCK               0x1407
 
 int remoteReadSCount = 0;
 IOReturn CIntelBTPatcher::newHostDeviceRequest(void *that, IOService *provider, StandardUSB::DeviceRequest &request, void *data, IOMemoryDescriptor *descriptor, unsigned int &length, IOUSBHostCompletion *completion, unsigned int timeout)
@@ -271,6 +280,8 @@ IOReturn CIntelBTPatcher::newHostDeviceRequest(void *that, IOService *provider, 
         hdr = (HciCommandHdr *)data;
         hdrLen = request.wLength - 3;
     }
+    if (hdr && clockFixEnabled && hdr->opcode == HCI_OP_READ_CLOCK && hdr->len >= 3 && hdrLen >= 6)
+        clockReadHandle = (uint16_t)(hdr->data[0] | (hdr->data[1] << 8));
     if (hdr) {
         // HCI reset, we need to send Random address again
         if (hdr->opcode == HCI_OP_RESET)
@@ -289,6 +300,7 @@ IOReturn CIntelBTPatcher::newHostDeviceRequest(void *that, IOService *provider, 
     return FunctionCast(newHostDeviceRequest, callbackIBTPatcher->oldHostDeviceRequest)(that, provider, request, data, descriptor, length, completion, timeout);
 }
 
+#define HCI_EVT_CMD_COMPLETE                          0x0E
 #define HCI_EVT_LE_META                               0x3E
 #define HCI_EVT_LE_META_READ_REMOTE_FEATURES_COMPLETE 0x04
 
@@ -309,7 +321,23 @@ static void asyncIOCompletion(void* owner, void* parameter, IOReturn status, uin
     static int leMetaStage = 0;
     uint32_t allocLen = bytesTransferred;
 
-    if (dataBuffer && bytesTransferred) {
+    // Read Clock Command Complete: 0E len ncmd 07 14 status handle(2) clock(4) accuracy(2)
+    if (clockFixEnabled && dataBuffer && bytesTransferred >= 14 && dataBuffer->getLength() >= 14 &&
+        (getKernelVersion() < KernelVersion::Sequoia || !dataBuffer->prepare(kIODirectionInOut))) {
+        uint8_t evt[8] = {0};
+        dataBuffer->readBytes(0, evt, sizeof(evt));
+        uint16_t handle = clockReadHandle;
+        if (evt[0] == HCI_EVT_CMD_COMPLETE && evt[3] == (HCI_OP_READ_CLOCK & 0xFF) && evt[4] == (HCI_OP_READ_CLOCK >> 8) &&
+            evt[5] == 0 && evt[6] == 0 && evt[7] == 0 && handle != 0) {
+            uint8_t fixed[2] = {(uint8_t)(handle & 0xFF), (uint8_t)(handle >> 8)};
+            dataBuffer->writeBytes(6, fixed, 2);
+            if (clockFixCount++ < 3)
+                SYSLOG(DRV_NAME, "[PATCH] Read Clock reply handle 0x0000 -> 0x%04x", handle);
+        }
+        if (getKernelVersion() >= KernelVersion::Sequoia) dataBuffer->complete(kIODirectionInOut);
+    }
+
+    if (asyncOwner->leHook && dataBuffer && bytesTransferred) {
         void *buffer = IOMalloc(allocLen);
         if (buffer) {
             if (dataBuffer->getLength() > 0 && (getKernelVersion() < KernelVersion::Sequoia || !dataBuffer->prepare(kIODirectionInOut))) {
@@ -347,8 +375,10 @@ static void asyncIOCompletion(void* owner, void* parameter, IOReturn status, uin
 IOReturn CIntelBTPatcher::
 newAsyncIO(void *that, IOMemoryDescriptor* dataBuffer, uint32_t bytesTransferred, IOUSBHostCompletion* completion, uint32_t completionTimeoutMs)
 {
-    if (remoteReadSCount > 0 && that == _hookPipeInstance && completion) {
+    if ((remoteReadSCount > 0 || clockFixEnabled) && that == _hookPipeInstance && completion &&
+        completion->action != asyncIOCompletion) {
         AsyncOwnerData *ownerData = new AsyncOwnerData;
+        ownerData->leHook = remoteReadSCount > 0;
         ownerData->action = completion->action;
         ownerData->owner = completion->owner;
         ownerData->dataBuffer = dataBuffer;
