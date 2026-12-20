@@ -21,6 +21,7 @@ typedef struct {
     void *owner;
     IOMemoryDescriptor *dataBuffer;
     IOUSBHostCompletionAction action;
+    bool leHook;
 } AsyncOwnerData;
 
 typedef struct __attribute__((packed))
