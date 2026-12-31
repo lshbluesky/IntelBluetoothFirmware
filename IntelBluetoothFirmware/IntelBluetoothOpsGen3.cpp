@@ -115,6 +115,11 @@ setup()
     int actLen = readVersionTyP(verPtr);
     
     if (actLen <= 0) {
+        // The controller sometimes misses its first command after a wake: ask once more.
+        actLen = readVersionTyP(verPtr);
+    }
+
+    if (actLen <= 0) {
         XYLog("Reading Intel version command failed\n");
         return false;
     }
